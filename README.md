@@ -44,3 +44,16 @@ Word counts must match. Suno's lyric alignment gives these timings for songs mad
 
 `export_timeline.py` writes a Final Cut XML (imports into Premiere), a CMX3600 EDL and
 a beats list from the same beat plan. See the top of that file for its arguments.
+
+## Use real video clips (`--shots`)
+
+Instead of `--images`, give a shot list. Each shot has a start time and a file (image or
+video clip). Starts snap to the nearest beat; short clips loop; the first shot starts at 0.
+
+    [{"start": 0, "file": "clips/01.mp4"}, {"start": 10.5, "file": "clips/02.mp4"}]
+
+    python make_video.py --audio song.mp3 --shots shots.json --title "SONG" \
+        --subtitle "Marianas Grown Productions" --lyrics lyrics.json --out video.mp4
+
+`lyrics.json` entries may give just `start` and `end` for a line; the words are then
+spread across the line.

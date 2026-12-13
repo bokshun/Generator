@@ -166,6 +166,41 @@ def draw_text_rgba(W, H, lines, anchor="left"):
     return np.array(shadow)
 
 
+VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi")
+
+
+class VideoScene:
+    """A clip used as a scene. Loops if the scene is longer than the clip."""
+
+    def __init__(self, path, W, H):
+        self.cap = cv2.VideoCapture(path)
+        if not self.cap.isOpened():
+            raise SystemExit(f"cannot open clip: {path}")
+        self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 24.0
+        self.n = max(1, int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        self.W, self.H = W, H
+        self.pos = -1
+        self.last = None
+
+    def frame(self, tsec):
+        idx = int(tsec * self.fps) % self.n
+        if idx != self.pos:
+            if idx != self.pos + 1:
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, fr = self.cap.read()
+            if not ok:
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ok, fr = self.cap.read()
+            if ok:
+                h, w = fr.shape[:2]
+                sc = max(self.W / w, self.H / h)
+                fr = cv2.resize(fr, (int(w * sc) + 1, int(h * sc) + 1), interpolation=cv2.INTER_AREA)
+                y0, x0 = (fr.shape[0] - self.H) // 2, (fr.shape[1] - self.W) // 2
+                self.last = np.ascontiguousarray(fr[y0:y0 + self.H, x0:x0 + self.W])
+            self.pos = idx
+        return self.last
+
+
 def smooth(x):
     x = np.clip(x, 0, 1)
     return x * x * (3 - 2 * x)
@@ -201,8 +236,14 @@ def build_lyric_pack(lines, W, H):
     band_h = int(H * 0.085)
     pack = []
     for ln in lines:
-        text, starts, end = ln["text"], ln["starts"], ln["end"]
+        text, end = ln["text"], ln["end"]
         words = text.split(" ")
+        starts = ln.get("starts")
+        if not starts:   # only line start/end given: spread words by length
+            w = np.array([len(x) + 1 for x in words], dtype=float)
+            cum = np.concatenate([[0], np.cumsum(w)[:-1]]) / w.sum()
+            starts = list(ln["start"] + cum * (end - ln["start"]))
+            ln["starts"] = starts
         tw = font.getlength(text)
         x0 = (W - tw) / 2
         y = (band_h - size) // 2 - int(size * 0.12)
@@ -249,7 +290,10 @@ def gold_edge(spans, x0, t):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--audio", required=True)
-    ap.add_argument("--images", nargs="+", required=True)
+    ap.add_argument("--images", nargs="*", default=[])
+    ap.add_argument("--shots", default=None,
+                    help="JSON list of {start, file}: shot order and start times (s), "
+                         "snapped to the nearest beat. Files may be images or video clips.")
     ap.add_argument("--title", default="")
     ap.add_argument("--subtitle", default="")
     ap.add_argument("--logo", default=None, help="dark-on-light logo, shown white")
@@ -280,24 +324,41 @@ def main():
     per = 8 if 8 * beat_len >= 3.8 else 16
     outro_start_t = max(dur - a.outro, dur * 0.7)
     first = beats[np.searchsorted(beats, 4.5)]
-    bounds = [0.0]
-    k = int(np.searchsorted(beats, first))
-    while k < len(beats) and beats[k] < outro_start_t - 2.0:
-        bounds.append(float(beats[k]))
-        k += per
     outro_t = float(beats[np.argmin(np.abs(beats - outro_start_t))])
+    shot_files = None
+    if a.shots:
+        import json
+        shots = sorted(json.load(open(a.shots, encoding="utf-8")), key=lambda d: d["start"])
+        bounds, shot_files = [0.0], [shots[0]["file"]]
+        for sh in shots[1:]:
+            b = float(beats[np.argmin(np.abs(beats - sh["start"]))])
+            if b <= bounds[-1] + 0.5 or b >= outro_t - 2.0:
+                continue
+            bounds.append(b)
+            shot_files.append(sh["file"])
+    else:
+        if not a.images:
+            raise SystemExit("give --images or --shots")
+        bounds = [0.0]
+        k = int(np.searchsorted(beats, first))
+        while k < len(beats) and beats[k] < outro_start_t - 2.0:
+            bounds.append(float(beats[k]))
+            k += per
     bounds.append(outro_t)          # last image scene ends, outro begins
     bounds.append(dur + 5)
     n_scenes = len(bounds) - 2      # image scenes (+ outro at index n_scenes)
     print(f"{n_scenes} scenes, cut every {per} beats, outro at {outro_t:.1f}s", flush=True)
 
     # ---- assets -----------------------------------------------------------
-    order = list(a.images)
+    order = shot_files if shot_files else list(a.images)
     crops = {}
     for c in a.crop:
         pth, x0, x1 = c.rsplit(":", 2)
         crops[pth] = (int(x0), int(x1))
-    prepped = {p: prep_scene(p, W, H, crops) for p in order}
+    prepped = {}
+    for p in dict.fromkeys(order):
+        prepped[p] = (VideoScene(p, W, H) if p.lower().endswith(VIDEO_EXTS)
+                      else prep_scene(p, W, H, crops))
     scenes = [prepped[order[i % len(order)]] for i in range(n_scenes)]
 
     title_layer = draw_text_rgba(W, H, [
@@ -366,8 +427,16 @@ def main():
 
     def render_scene(i, t, fidx):
         """BGR frame for image scene i at time t."""
-        bg, fgc = scenes[i]
         length = bounds[i + 1] - bounds[i]
+        if isinstance(scenes[i], VideoScene):
+            pul = pulse_at(t)
+            fr = scenes[i].frame(t - bounds[i])
+            sv = 1.0 + 0.018 * pul
+            Mv = np.array([[sv, 0, W / 2 - sv * W / 2], [0, sv, H / 2 - sv * H / 2]], dtype=np.float32)
+            out = cv2.warpAffine(fr, Mv, (W, H), flags=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+            return out + 10.0 * pul
+        bg, fgc = scenes[i]
         p = (t - bounds[i]) / length
         pul = pulse_at(t)
         low = float(spec[min(fidx, n_frames - 1), :8].mean())
